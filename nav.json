@@ -32,7 +32,7 @@
   {
     "id": "secret",
     "type": "secret",
-    "label": "不要打开",
+    "label": "嘿嘿",
     "desc": "",
     "icon": "eye"
   },
