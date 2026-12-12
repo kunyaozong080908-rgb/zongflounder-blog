@@ -666,6 +666,8 @@ html[data-theme="light"] .moon{display:none}
           <div class="body-tools">
             <button type="button" class="btn btn-ghost btn-tiny" id="imgUploadBtn">插入图片</button>
             <input type="file" id="imgFileInput" accept="image/*" hidden>
+            <button type="button" class="btn btn-ghost btn-tiny" id="docImportBtn">导入 Word / PDF</button>
+            <input type="file" id="docFileInput" accept=".docx,.pdf,.md,.markdown,.txt" hidden>
             <span class="upload-hint" id="imgUploadHint"></span>
           </div>
         </div>
@@ -976,37 +978,577 @@ function insertIntoBody(path) {
   ta.focus();
   ta.setSelectionRange(pos, pos);
 }
+async function uploadImageFile(file) {
+  const c = await compressImage(file);
+  const name = 'images/img-' + Date.now().toString(36) + '-' + Math.floor(Math.random() * 1296).toString(36) + '.jpg';
+  const api = REPO_API + '/contents/' + name;
+  let sha = null;
+  const gr = await fetch(api, { headers: authHeaders() });
+  if (gr.status === 200) sha = (await gr.json()).sha;
+  else if (!gr.ok && gr.status !== 404) throw new Error('读取远程状态失败（' + gr.status + '）');
+  const payload = { message: '上传文章图片 ' + name, content: c.b64, branch: BRANCH };
+  if (sha) payload.sha = sha;
+  const pr = await fetch(api, {
+    method: 'PUT',
+    headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
+    body: JSON.stringify(payload),
+  });
+  if (!pr.ok) {
+    let d = '';
+    try { d = (await pr.json()).message || ''; } catch (e) {}
+    throw new Error('上传失败（' + pr.status + '）' + d);
+  }
+  return name;
+}
 async function uploadImage(file) {
   if (!canWrite()) { alert('请先点「管理登录」。'); return; }
   const hint = $('#imgUploadHint');
   try {
     hint.textContent = '正在压缩…';
-    const c = await compressImage(file);
     hint.textContent = '正在上传到 GitHub…';
-    const name = 'images/img-' + Date.now().toString(36) + '.jpg';
-    const api = REPO_API + '/contents/' + name;
-    let sha = null;
-    const gr = await fetch(api, { headers: authHeaders() });
-    if (gr.status === 200) sha = (await gr.json()).sha;
-    else if (!gr.ok && gr.status !== 404) throw new Error('读取远程状态失败（' + gr.status + '）');
-    const payload = { message: '上传文章图片 ' + name, content: c.b64, branch: BRANCH };
-    if (sha) payload.sha = sha;
-    const pr = await fetch(api, {
-      method: 'PUT',
-      headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders()),
-      body: JSON.stringify(payload),
-    });
-    if (!pr.ok) {
-      let d = '';
-      try { d = (await pr.json()).message || ''; } catch (e) {}
-      throw new Error('上传失败（' + pr.status + '）' + d);
-    }
+    const name = await uploadImageFile(file);
     insertIntoBody(name);
     hint.textContent = '已插入，记得保存文章';
   } catch (err) {
     hint.textContent = '';
     alert(err.message);
   }
+}
+
+/* ---------- 文档导入：.md / .txt / .docx ---------- */
+function fileExt(name) {
+  const m = String(name || '').toLowerCase().match(/\.([a-z0-9]+)$/);
+  return m ? m[1] : '';
+}
+function baseName(name) {
+  return String(name || '').replace(/\.[^.]+$/, '').trim() || '导入的文章';
+}
+function readAsArrayBuffer(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(fr.result);
+    fr.onerror = () => reject(new Error('读取文件失败'));
+    fr.readAsArrayBuffer(file);
+  });
+}
+function decodeText(buf) {
+  const BAD = String.fromCharCode(0xFFFD);
+  const BOM = String.fromCharCode(0xFEFF);
+  let text = new TextDecoder('utf-8').decode(buf);
+  if (text.indexOf(BAD) >= 0) {
+    try {
+      const gbk = new TextDecoder('gbk').decode(buf);
+      if (gbk.indexOf(BAD) < 0) text = gbk;
+    } catch (e) {}
+  }
+  if (text.charAt(0) === BOM) text = text.slice(1);
+  return text;
+}
+function normalizeDate(s) {
+  const m = String(s || '').match(/(\d{4})\D{1,2}(\d{1,2})\D{1,2}(\d{1,2})/);
+  if (!m) return '';
+  const p = (n) => (String(n).length < 2 ? '0' + n : String(n));
+  return m[1] + '-' + p(m[2]) + '-' + p(m[3]);
+}
+function xmlUnescape(s) {
+  return String(s)
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+function xmlEscape(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/* Markdown / 纯文本：支持开头的 --- front matter（title/date/tags/summary） */
+function parseMarkdownDoc(text, filename) {
+  const lines = String(text == null ? '' : text).split(CR).join('').split(NL);
+  const doc = { title: '', date: '', tags: [], sub: '', body: '' };
+  let start = 0;
+  if (lines.length && lines[0].trim() === '---') {
+    let end = -1;
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].trim() === '---') { end = i; break; }
+    }
+    if (end > 0) {
+      for (let i = 1; i < end; i++) {
+        const m = lines[i].match(/^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/);
+        if (!m) continue;
+        const k = m[1].toLowerCase();
+        const v = m[2].trim().replace(/^["']|["']$/g, '');
+        if (k === 'title') doc.title = v;
+        else if (k === 'date') doc.date = normalizeDate(v);
+        else if (k === 'tags' || k === 'tag') doc.tags = v.replace(/^\[|\]$/g, '').split(/[,，;；\s]+/).filter(Boolean);
+        else if (k === 'summary' || k === 'sub' || k === 'desc' || k === 'description' || k === 'excerpt') doc.sub = v;
+      }
+      start = end + 1;
+    }
+  }
+  const rest = lines.slice(start);
+  if (!doc.title) {
+    for (let i = 0; i < rest.length; i++) {
+      const h = rest[i].match(/^\s*#\s+(.+?)\s*#*\s*$/);
+      if (h) { doc.title = h[1].trim(); rest.splice(i, 1); break; }
+    }
+  }
+  if (!doc.title) doc.title = baseName(filename);
+  doc.body = rest.join(NL).trim();
+  return doc;
+}
+
+/* docx 是 zip：读中央目录，按需解压（浏览器自带 DecompressionStream，无需外部库） */
+async function readZip(buffer) {
+  const dv = new DataView(buffer);
+  let eocd = -1;
+  const floor = Math.max(0, dv.byteLength - 66000);
+  for (let i = dv.byteLength - 22; i >= floor; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('这不是有效的 .docx（老式 .doc 请先在 Word 里另存为 .docx）');
+  const total = dv.getUint16(eocd + 10, true);
+  let off = dv.getUint32(eocd + 16, true);
+  const map = {};
+  const dec = new TextDecoder('utf-8');
+  for (let i = 0; i < total; i++) {
+    if (off + 46 > dv.byteLength || dv.getUint32(off, true) !== 0x02014b50) break;
+    const method = dv.getUint16(off + 10, true);
+    const compSize = dv.getUint32(off + 20, true);
+    const nameLen = dv.getUint16(off + 28, true);
+    const extraLen = dv.getUint16(off + 30, true);
+    const cmtLen = dv.getUint16(off + 32, true);
+    const localOff = dv.getUint32(off + 42, true);
+    const name = dec.decode(new Uint8Array(buffer, off + 46, nameLen));
+    map[name] = { method: method, compSize: compSize, localOff: localOff };
+    off += 46 + nameLen + extraLen + cmtLen;
+  }
+  return {
+    has: (name) => !!map[name],
+    async text(name) {
+      const bytes = await this.bytes(name);
+      return bytes ? new TextDecoder('utf-8').decode(bytes) : null;
+    },
+    async bytes(name) {
+      const e = map[name];
+      if (!e || e.localOff + 30 > dv.byteLength) return null;
+      const nameLen = dv.getUint16(e.localOff + 26, true);
+      const extraLen = dv.getUint16(e.localOff + 28, true);
+      const start = e.localOff + 30 + nameLen + extraLen;
+      if (start + e.compSize > dv.byteLength) return null;
+      const raw = new Uint8Array(buffer, start, e.compSize);
+      if (e.method === 0) return raw.slice();
+      if (e.method !== 8) throw new Error('文档使用了不支持的压缩方式');
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('当前浏览器不支持直接解析 Word，请把文档另存为 .md 或 .txt 再上传，或换用新版 Chrome / Edge。');
+      }
+      const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    },
+  };
+}
+function docxRunsText(inner) {
+  let out = '';
+  const tRe = /<w:t[^>]*>([\s\S]*?)<\/w:t>|<w:tab\b[^>]*\/>|<w:br\b[^>]*\/>/g;
+  let m;
+  while ((m = tRe.exec(inner)) !== null) {
+    if (m[1] != null) out += xmlUnescape(m[1]);
+    else out += ' ';
+  }
+  return out;
+}
+function docxStyleMap(xml) {
+  const map = {};
+  if (!xml) return map;
+  const re = /<w:style\b[^>]*w:styleId="([^"]+)"[^>]*>([\s\S]*?)<\/w:style>/g;
+  let m;
+  while ((m = re.exec(xml)) !== null) {
+    const nm = m[2].match(/<w:name\s+w:val="([^"]+)"/);
+    if (nm) map[m[1]] = nm[1];
+  }
+  return map;
+}
+function docxBodyMarkdown(xml, styleMap) {
+  let s = xml.replace(/<w:p\b[^>]*\/>/g, '<w:p></w:p>');
+  s = s.replace(/<w:tbl>[\s\S]*?<\/w:tbl>/g, (tbl) => {
+    const rows = [];
+    const rowRe = /<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g;
+    let rm;
+    while ((rm = rowRe.exec(tbl)) !== null) {
+      const cells = [];
+      const cellRe = /<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g;
+      let cm;
+      while ((cm = cellRe.exec(rm[1])) !== null) {
+        const ps = [];
+        const pRe = /<w:p\b[^>]*>([\s\S]*?)<\/w:p>/g;
+        let pm;
+        while ((pm = pRe.exec(cm[1])) !== null) ps.push(docxRunsText(pm[1]));
+        cells.push(ps.join(' ').trim());
+      }
+      if (cells.length) rows.push(cells.join(' ｜ '));
+    }
+    return rows.map((r) => '<w:p><w:r><w:t>' + xmlEscape(r) + '</w:t></w:r></w:p>').join('');
+  });
+  const lines = [];
+  const imgs = [];
+  let title = '';
+  const pRe = /<w:p\b[^>]*>([\s\S]*?)<\/w:p>/g;
+  let pm;
+  while ((pm = pRe.exec(s)) !== null) {
+    const p = pm[1];
+    const styleM = p.match(/<w:pStyle\s+w:val="([^"]+)"/);
+    const styleId = styleM ? styleM[1] : '';
+    const style = (styleMap && styleMap[styleId]) || styleId;
+    let text = '';
+    const runRe = /<w:r\b[^>]*>([\s\S]*?)<\/w:r>/g;
+    let rm;
+    while ((rm = runRe.exec(p)) !== null) {
+      const inner = rm[1];
+      const blipRe = /<a:blip[^>]*r:embed="([^"]+)"/g;
+      let bm;
+      while ((bm = blipRe.exec(inner)) !== null) {
+        if (imgs.indexOf(bm[1]) < 0) imgs.push(bm[1]);
+        text += '[[IMG:' + bm[1] + ']]';
+      }
+      const chunk = docxRunsText(inner);
+      if (!chunk) continue;
+      const bold = /<w:b\s*\/>|<w:b\s+w:val="(?:1|true|on)"/.test(inner);
+      text += bold ? '**' + chunk + '**' : chunk;
+    }
+    const tokens = text.match(/\[\[IMG:[^\]]+\]\]/g) || [];
+    const rest = text.split(/\[\[IMG:[^\]]+\]\]/).join('').trim();
+    const headM = String(style).trim().match(/^(?:heading|标题)\s*([1-6])$/i);
+    const isTitleStyle = /^(?:title|标题)$/i.test(String(style).trim());
+    const olM = p.match(/<w:outlineLvl\s+w:val="(\d)"/);
+    const outline = olM ? parseInt(olM[1], 10) + 1 : 0;
+    const isHeading1 = isTitleStyle || (headM && headM[1] === '1') || outline === 1;
+    const isHeading2 = !!((headM && headM[1] !== '1') || outline > 1);
+    if (tokens.length) {
+      if (rest) lines.push(rest);
+      tokens.forEach((t) => { lines.push(t); lines.push(''); });
+      continue;
+    }
+    if (!text.trim()) { lines.push(''); continue; }
+    const t = text.trim();
+    if (isHeading1 && !title) { title = t.replace(/\*\*/g, ''); lines.push(''); continue; }
+    if (isHeading1 || isHeading2) {
+      if (lines.length && /^- /.test(lines[lines.length - 1])) lines.push('');
+      lines.push('## ' + t); lines.push(''); continue;
+    }
+    if (/<w:numPr>/.test(p)) { lines.push('- ' + t); continue; }
+    if (lines.length && /^- /.test(lines[lines.length - 1])) lines.push('');
+    lines.push(t);
+    lines.push('');
+  }
+  let out = lines.join(NL);
+  while (out.indexOf(NL + NL + NL) >= 0) out = out.split(NL + NL + NL).join(NL + NL);
+  return { title: title.trim(), body: out.trim(), imageRelIds: imgs };
+}
+async function parseDocx(file) {
+  const buf = await readAsArrayBuffer(file);
+  const zip = await readZip(buf);
+  const docXml = await zip.text('word/document.xml');
+  if (!docXml) throw new Error('这个 .docx 里找不到正文，可能文件已损坏');
+  const styleMap = docxStyleMap(await zip.text('word/styles.xml'));
+  const parsed = docxBodyMarkdown(docXml, styleMap);
+  const relsXml = (await zip.text('word/_rels/document.xml.rels')) || '';
+  const targets = {};
+  const relRe = /<Relationship\b[^>]*>/g;
+  let rm;
+  while ((rm = relRe.exec(relsXml)) !== null) {
+    const tag = rm[0];
+    if (!/image/i.test(tag)) continue;
+    const idM = tag.match(/Id="([^"]+)"/);
+    const tM = tag.match(/Target="([^"]+)"/);
+    if (!idM || !tM) continue;
+    let t = tM[1].replace(/^\/+/, '').replace(/^\.\//, '');
+    if (t.indexOf('word/') !== 0) t = 'word/' + t;
+    targets[idM[1]] = t;
+  }
+  return { title: parsed.title || baseName(file.name), body: parsed.body, imageRelIds: parsed.imageRelIds, imageTargets: targets, zip: zip };
+}
+async function uploadDocImages(doc, hint) {
+  let body = doc.body;
+  let done = 0, failed = 0;
+  const total = doc.imageRelIds.length;
+  for (let i = 0; i < total; i++) {
+    const id = doc.imageRelIds[i];
+    const path = doc.imageTargets[id];
+    let bytes = null;
+    if (path) {
+      try { bytes = await doc.zip.bytes(path); } catch (e) { bytes = null; }
+    }
+    if (!bytes || !bytes.length) { failed++; body = body.split('[[IMG:' + id + ']]').join(''); continue; }
+    hint.textContent = '正在上传文档里的图片 ' + (done + 1) + ' / ' + total + '…';
+    try {
+      const ext = fileExt(path) || 'png';
+      const type = ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : 'image/' + ext;
+      const f = new File([bytes], 'doc-img.' + ext, { type: type });
+      const saved = await uploadImageFile(f);
+      body = body.split('[[IMG:' + id + ']]').join('![图片](' + saved + ')');
+      done++;
+    } catch (e) {
+      failed++;
+      body = body.split('[[IMG:' + id + ']]').join('');
+    }
+  }
+  body = body.split(NL + NL + NL).join(NL + NL).trim();
+  doc.body = body;
+  doc.uploadedImages = done;
+  doc.failedImages = failed;
+  return doc;
+}
+function applyImportedDoc(doc) {
+  if (!editorOverlay.classList.contains('open')) openEditor(null);
+  const titleEl = $('#fTitle');
+  if (!titleEl.value.trim() && doc.title) titleEl.value = doc.title;
+  if (!$('#fDate').value && doc.date) $('#fDate').value = doc.date;
+  if (!$('#fTags').value.trim() && doc.tags && doc.tags.length) $('#fTags').value = doc.tags.join(', ');
+  if (!$('#fSub').value.trim() && doc.sub) $('#fSub').value = doc.sub;
+  const ta = $('#fBody');
+  const incoming = String(doc.body || '');
+  if (!ta.value.trim()) {
+    ta.value = incoming;
+  } else {
+    const replace = window.confirm('编辑器里已经有正文了。' + NL + NL + '确定 = 用文档内容替换现有正文；取消 = 把文档内容接在光标后面。');
+    if (replace) {
+      ta.value = incoming;
+    } else {
+      const start = ta.selectionStart, end = ta.selectionEnd;
+      const snippet = NL + NL + incoming + NL;
+      ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(end);
+    }
+  }
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+async function importDocument(file) {
+  if (!canWrite()) { openLogin(); return; }
+  const hint = $('#imgUploadHint');
+  const ext = fileExt(file.name);
+  if (ext === 'doc') {
+    alert('老式 .doc 读不了。请在 Word 里「另存为」.docx 再导入。');
+    return;
+  }
+  if (['md', 'markdown', 'txt', 'docx', 'pdf'].indexOf(ext) < 0) {
+    alert('支持 .docx、.pdf、.md、.txt 四种文档。');
+    return;
+  }
+  const wasEmpty = !editorOverlay.classList.contains('open') || !$('#fBody').value.trim();
+  try {
+    let doc;
+    if (ext === 'docx') {
+      hint.textContent = '正在解析 Word 文档…';
+      doc = await parseDocx(file);
+      if (doc.imageRelIds.length) doc = await uploadDocImages(doc, hint);
+    } else if (ext === 'pdf') {
+      hint.textContent = '正在加载 PDF 解析组件…';
+      doc = await parsePdf(file);
+    } else {
+      const buf = await readAsArrayBuffer(file);
+      const md = parseMarkdownDoc(decodeText(buf), file.name);
+      doc = { title: md.title, date: md.date, tags: md.tags, sub: md.sub, body: md.body };
+    }
+    applyImportedDoc(doc);
+    const extra = doc.uploadedImages ? '，已上传 ' + doc.uploadedImages + ' 张图片' : '';
+    const bad = doc.failedImages ? '，' + doc.failedImages + ' 张图片没取到' : '';
+    hint.textContent = '已导入' + extra + bad;
+    if (wasEmpty && String(doc.body || '').trim()) {
+      const name = $('#fTitle').value.trim() || doc.title || '这篇文章';
+      const go = window.confirm('已导入「' + name + '」。' + NL + NL +
+        '现在就发布吗？' + NL +
+        '确定 = 立即发布，所有访客约 1 分钟后可见；' + NL +
+        '取消 = 先留在编辑器里检查、修改，再手动点「保存并发布」。');
+      if (go) {
+        hint.textContent = '正在发布…';
+        const ok = await publishPost();
+        hint.textContent = ok ? '' : '发布没成功，内容还在编辑器里，可以直接重试。';
+      } else {
+        hint.textContent = '已导入' + extra + bad + '，检查后点「保存并发布」';
+      }
+    }
+  } catch (err) {
+    hint.textContent = '';
+    alert(err.message || '导入失败');
+  }
+}
+
+/* ---------- PDF：按需加载 pdf.js，提取文字并还原段落 ---------- */
+const PDF_SOURCES = [
+  {
+    script: 'https://fastly.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js',
+    worker: 'https://fastly.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js',
+  },
+  {
+    script: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
+    worker: 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js',
+  },
+];
+let pdfLibPromise = null;
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => { if (s.parentNode) s.parentNode.removeChild(s); reject(new Error('脚本加载失败')); };
+    document.head.appendChild(s);
+  });
+}
+function loadPdfLib() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (pdfLibPromise) return pdfLibPromise;
+  const chain = (async () => {
+    for (let i = 0; i < PDF_SOURCES.length; i++) {
+      const src = PDF_SOURCES[i];
+      try {
+        await loadScriptOnce(src.script);
+        if (window.pdfjsLib) {
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = src.worker;
+          return window.pdfjsLib;
+        }
+      } catch (e) {}
+    }
+    pdfLibPromise = null;
+    throw new Error('PDF 解析组件没能加载（网络受限）。可以先把 PDF 用 Word 打开、另存为 .docx 再导入，或换 Chrome / Edge 打开本站重试。');
+  })();
+  pdfLibPromise = chain;
+  return chain;
+}
+/* 同一行里的文字块按纵坐标归并，再按横坐标拼接 */
+function pdfPageLines(items) {
+  const rows = [];
+  (items || []).forEach((it) => {
+    const str = it.str;
+    if (str == null || str === '') return;
+    const tr = it.transform || [1, 0, 0, 1, 0, 0];
+    const x = tr[4];
+    const y = tr[5];
+    const size = Math.abs(tr[3]) || it.height || 10;
+    let row = null;
+    for (let i = 0; i < rows.length; i++) {
+      if (Math.abs(rows[i].y - y) <= Math.max(1.8, size * 0.45)) { row = rows[i]; break; }
+    }
+    if (!row) { row = { y: y, items: [] }; rows.push(row); }
+    row.items.push({ x: x, str: str, size: size, w: it.width || 0 });
+  });
+  rows.sort((a, b) => b.y - a.y);
+  const out = [];
+  rows.forEach((row) => {
+    row.items.sort((a, b) => a.x - b.x);
+    let text = '';
+    let prevEnd = null;
+    let maxSize = 0;
+    row.items.forEach((it) => {
+      if (prevEnd != null) {
+        const gap = it.x - prevEnd;
+        if (gap > Math.max(1.2, it.size * 0.16)) {
+          const a = text.charAt(text.length - 1);
+          const b = it.str.charAt(0);
+          if (/[A-Za-z0-9]/.test(a) && /[A-Za-z0-9]/.test(b)) text += ' ';
+        }
+      }
+      text += it.str;
+      prevEnd = it.x + it.w;
+      if (it.size > maxSize) maxSize = it.size;
+    });
+    const clean = text.replace(/\s+/g, ' ').trim();
+    if (clean) out.push({ text: clean, size: maxSize, y: row.y });
+  });
+  return out;
+}
+/* 行 → Markdown：按字号认标题、按行距认段落、识别项目符号 */
+function pdfLinesToMarkdown(lines) {
+  if (!lines.length) return '';
+  const sizes = lines.map((l) => l.size).filter((s) => s > 0).sort((a, b) => a - b);
+  const median = sizes.length ? sizes[Math.floor(sizes.length / 2)] : 10;
+  const gaps = [];
+  for (let i = 1; i < lines.length; i++) {
+    const g = lines[i - 1].y - lines[i].y;
+    if (g > 0 && g < 1e8) gaps.push(g);
+  }
+  gaps.sort((a, b) => a - b);
+  const gapRef = gaps.length ? gaps[Math.floor(gaps.length / 2)] : median * 1.4;
+  const breakGap = Math.max(gapRef * 1.45, median * 1.55);
+  const blocks = [];
+  let para = '';
+  let prev = null;
+  const flushPara = () => { if (para) { blocks.push(para); para = ''; } };
+  const pushItem = (text) => {
+    const last = blocks.length ? blocks[blocks.length - 1] : '';
+    if (last.indexOf('- ') === 0) blocks[blocks.length - 1] = last + NL + '- ' + text;
+    else blocks.push('- ' + text);
+  };
+  lines.forEach((l, i) => {
+    const txt = String(l.text || '').trim();
+    if (!txt) { flushPara(); prev = null; return; }
+    const isHead = l.size > median * 1.18 && txt.length <= 60;
+    const numHead = txt.match(/^(\d{1,2}[.、)．]\s*)(\S.*)$/);
+    const nextLine = lines[i + 1];
+    const nextIsNum = !!(nextLine && /^(\d{1,2}[.、)．])\s*\S/.test(String(nextLine.text || '')));
+    const isNumHead = !!numHead && txt.length <= 14 && !nextIsNum && !/[。；;，,]$/.test(txt);
+    const bullet = txt.match(/^[•·▪◦‣∙]\s*(.+)$/);
+    const numItem = !isNumHead ? txt.match(/^(\d{1,2}[.、)．])\s*(.+)$/) : null;
+    if (isHead || isNumHead) {
+      flushPara();
+      blocks.push('## ' + txt);
+      prev = l;
+      return;
+    }
+    if (bullet || numItem) {
+      flushPara();
+      pushItem((bullet ? bullet[1] : numItem[2]).trim());
+      prev = l;
+      return;
+    }
+    const gap = prev ? prev.y - l.y : 0;
+    const sentenceEnd = !!prev && /[。！？!?]$/.test(prev.text);
+    if (!para) { para = txt; }
+    else if (gap > breakGap || (sentenceEnd && gap > gapRef * 1.15)) { flushPara(); para = txt; }
+    else {
+      const joinSpace = /[A-Za-z0-9]$/.test(para) && /^[A-Za-z0-9]/.test(txt) && !/[-–—]$/.test(para);
+      para += (joinSpace ? ' ' : '') + txt;
+    }
+    prev = l;
+  });
+  flushPara();
+  return blocks.join(NL + NL).trim();
+}
+async function parsePdf(file) {
+  const lib = await loadPdfLib();
+  const buf = await readAsArrayBuffer(file);
+  let pdf;
+  try {
+    pdf = await lib.getDocument({ data: new Uint8Array(buf), isEvalSupported: false }).promise;
+  } catch (e) {
+    if (e && e.name === 'PasswordException') throw new Error('这个 PDF 设了打开密码，请先取消密码保护再导入。');
+    throw new Error('PDF 打不开：' + ((e && e.message) || '文件可能已损坏'));
+  }
+  let metaTitle = '';
+  try {
+    const meta = await pdf.getMetadata();
+    if (meta && meta.info && meta.info.Title) metaTitle = String(meta.info.Title).trim();
+  } catch (e) {}
+  const lines = [];
+  for (let p = 1; p <= pdf.numPages; p++) {
+    const page = await pdf.getPage(p);
+    const tc = await page.getTextContent();
+    Array.prototype.push.apply(lines, pdfPageLines(tc.items));
+    lines.push({ text: '', size: 0, y: -1e9 });
+    try { page.cleanup(); } catch (e) {}
+  }
+  try { await pdf.destroy(); } catch (e) {}
+  const body = pdfLinesToMarkdown(lines);
+  if (!body.replace(/\s/g, '')) {
+    throw new Error('这个 PDF 里提取不到文字，多半是扫描件或纯图片。请先做 OCR 转成文字，或把文档另存为 .docx / .md 再导入。');
+  }
+  let title = metaTitle;
+  if (!title) {
+    const m = body.match(/^##\s+(.+)$/m);
+    title = m ? m[1].trim() : '';
+  }
+  if (!title) title = baseName(file.name);
+  return { title: title, body: body, tags: [], sub: '', date: '' };
 }
 
 /* ---------- 正文排版 ---------- */
@@ -1193,6 +1735,7 @@ function viewBlog(query) {
     .join('');
   const ownerActions = canWrite()
     ? '<button class="btn btn-primary" type="button" data-action="new-post">写文章</button>' +
+      '<button class="btn btn-ghost btn-tiny" type="button" data-action="import-doc">导入 Word / PDF</button>' +
       '<button class="btn btn-ghost btn-tiny" type="button" data-action="export">导出备份</button>' +
       '<button class="btn btn-ghost btn-tiny" type="button" data-action="import">导入文章</button>'
     : '';
@@ -1524,10 +2067,13 @@ function openEditor(id) {
 }
 function closeEditor() { editorOverlay.classList.remove('open'); editingId = null; }
 
-async function submitEditor(e) {
+function submitEditor(e) {
   e.preventDefault();
+  publishPost();
+}
+async function publishPost() {
   const title = $('#fTitle').value.trim();
-  if (!title) { alert('标题不能为空。'); $('#fTitle').focus(); return; }
+  if (!title) { alert('标题不能为空。'); $('#fTitle').focus(); return false; }
   const date = $('#fDate').value || todayStr();
   const tags = $('#fTags').value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
   const post = {
@@ -1547,11 +2093,15 @@ async function submitEditor(e) {
   saveBtn.disabled = true; saveBtn.textContent = '发布中…';
   try {
     await commitPosts((idx >= 0 ? '更新文章：' : '发布文章：') + title);
+    editingId = post.id;
     closeEditor();
-    render();
+    if (location.hash === '#/blog' || location.hash === '' || location.hash === '#/') render();
+    else location.hash = '#/post/' + encodeURIComponent(post.id);
     toast('已提交，约 1 分钟后所有访客可见');
+    return true;
   } catch (err) {
     alert(err.message);
+    return false;
   } finally {
     saveBtn.disabled = false; saveBtn.textContent = '保存并发布';
   }
@@ -1932,6 +2482,12 @@ $('#imgFileInput').addEventListener('change', (e) => {
   if (file) uploadImage(file);
   e.target.value = '';
 });
+$('#docImportBtn').addEventListener('click', () => $('#docFileInput').click());
+$('#docFileInput').addEventListener('change', (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (file) importDocument(file);
+  e.target.value = '';
+});
 
 $('#pageClose').addEventListener('click', closePage);
 $('#pageCancel').addEventListener('click', closePage);
@@ -1975,6 +2531,7 @@ document.addEventListener('click', (e) => {
   else if (act === 'edit-nav') openNavEditor();
   else if (act === 'edit-rich') openRichEditor(el.dataset.id);
   else if (act === 'export') exportPosts();
+  else if (act === 'import-doc') $('#docFileInput').click();
   else if (act === 'import') $('#importFile').click();
 });
 
